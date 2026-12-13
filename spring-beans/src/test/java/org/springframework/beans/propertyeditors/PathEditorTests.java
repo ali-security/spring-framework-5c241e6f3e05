@@ -22,6 +22,10 @@ import java.nio.file.Path;
 
 import org.junit.jupiter.api.Test;
 
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.ResourceEditor;
 import org.springframework.util.ClassUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,6 +68,22 @@ public class PathEditorTests {
 	@Test
 	public void testAbsolutePath() {
 		PropertyEditor pathEditor = new PathEditor();
+		pathEditor.setAsText("/no_way_this_file_is_found.doc");
+		Object value = pathEditor.getValue();
+		assertThat(value instanceof Path).isTrue();
+		Path path = (Path) value;
+		assertThat(!path.toFile().exists()).isTrue();
+	}
+
+	@Test
+	public void testAbsolutePathWithExistingNonFileResource() {
+		DefaultResourceLoader resourceLoader = new DefaultResourceLoader() {
+			@Override
+			protected Resource getResourceByPath(String path) {
+				return new ByteArrayResource(new byte[0]);
+			}
+		};
+		PropertyEditor pathEditor = new PathEditor(new ResourceEditor(resourceLoader, null));
 		pathEditor.setAsText("/no_way_this_file_is_found.doc");
 		Object value = pathEditor.getValue();
 		assertThat(value instanceof Path).isTrue();
