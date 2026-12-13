@@ -18,17 +18,28 @@ package org.springframework.web.reactive.function.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpMethod;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
+
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * @author Arjen Poutsma
@@ -93,6 +104,91 @@ public class PathResourceLookupFunctionTests {
 		StepVerifier.create(result)
 				.expectComplete()
 				.verify();
+	}
+
+	@Test  // gh-33689
+	public void encodedPathWithinLocation() throws Exception {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", fileSystemLocation());
+		Mono<Resource> result = function.apply(initRequest("/resources/response.txt"));
+
+		File expected = new ClassPathResource("child/response.txt", getClass()).getFile().getCanonicalFile();
+		StepVerifier.create(result)
+				.expectNextMatches(resource -> {
+					try {
+						return expected.equals(resource.getFile().getCanonicalFile());
+					}
+					catch (IOException ex) {
+						return false;
+					}
+				})
+				.expectComplete()
+				.verify();
+	}
+
+	@ParameterizedTest  // gh-33689
+	@ValueSource(strings = {
+			"..%2Fresponse.txt",
+			"%2E%2E%2Fresponse.txt",
+			"test%2F..%2F..%2Fresponse.txt",
+			"..%252Fresponse.txt",
+			"%252E%252E%252Fresponse.txt",
+			"%2E%2E%252Fresponse.txt",
+			"%2F%2F%2E%2E%2F%2F%2E%2E%2Fserver%2Fresponse.txt"
+	})
+	public void encodedTraversalPathIsRejected(String requestPath) throws Exception {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", fileSystemLocation());
+		Mono<Resource> result = function.apply(initRequest("/resources/" + requestPath));
+
+		StepVerifier.create(result).expectComplete().verify();
+	}
+
+	@Test  // CVE-2024-38819
+	public void encodedTraversalThroughSymlinkIsRejected(@TempDir Path tempDir) throws Exception {
+		Path outside = Files.createDirectories(tempDir.resolve("outside"));
+		Path nested = Files.createDirectories(outside.resolve("nested"));
+		Files.write(outside.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path staticDir = Files.createDirectories(tempDir.resolve("static"));
+		assumeTrue(createSymbolicLink(staticDir.resolve("link"), nested), "Symbolic links not supported");
+
+		// "static/link/../secret.txt" is resolved by the file system through the link to "outside/secret.txt"
+		assumeTrue(new File(staticDir.toFile(), "link/../secret.txt").exists(),
+				"File system does not resolve \"..\" through symbolic links");
+
+		Resource location = new FileSystemResource(staticDir.toFile().getPath() + "/");
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		String[] requestPaths = {
+				"link/%2E%2E/secret.txt",
+				"link/%2e%2e/secret.txt",
+				"link%2F%2E%2E%2Fsecret.txt",
+				"link/%252E%252E/secret.txt"
+		};
+		for (String requestPath : requestPaths) {
+			Mono<Resource> result = function.apply(initRequest("/resources/" + requestPath));
+			StepVerifier.create(result).expectComplete().verify();
+		}
+	}
+
+	private static boolean createSymbolicLink(Path link, Path target) {
+		try {
+			Files.createSymbolicLink(link, target);
+			return true;
+		}
+		catch (UnsupportedOperationException | IOException | SecurityException ex) {
+			return false;
+		}
+	}
+
+	private static Resource fileSystemLocation() throws Exception {
+		File dir = new ClassPathResource("org/springframework/web/reactive/function/server/child/").getFile();
+		return new FileSystemResource(dir.getPath() + "/");
+	}
+
+	private static ServerRequest initRequest(String requestUri) {
+		// Use the URI variant: the String variant re-encodes, and these tests rely on the raw path
+		MockServerHttpRequest mockRequest =
+				MockServerHttpRequest.method(HttpMethod.GET, URI.create("https://localhost" + requestUri)).build();
+		return new DefaultServerRequest(MockServerWebExchange.from(mockRequest), Collections.emptyList());
 	}
 
 	@Test
